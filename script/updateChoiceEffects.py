@@ -15,9 +15,14 @@ import json
 from pathlib import Path
 import re
 import time
-from urllib.parse import quote, unquote, urlencode
+from urllib.parse import quote, unquote, urlencode, urlsplit, parse_qs
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+
+try:
+    from script.choiceCoverage import audit_card, parse_event_groups, summarize_coverage
+except ModuleNotFoundError:
+    from choiceCoverage import audit_card, parse_event_groups, summarize_coverage
 
 WIKI = 'https://shinycolors.wiki'
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,6 +35,8 @@ class Tables(HTMLParser):
         self.source = source
         self.tables = []
         self.links = set()
+        self.redlinks = set()
+        self.sources = set()
         self.stack = []
         self.cell = None
         self.skip = 0
@@ -38,8 +45,17 @@ class Tables(HTMLParser):
         attrs = dict(attrs)
         if 'data-sczh-source' in attrs:
             self.source = attrs['data-sczh-source']
-        if tag == 'a' and attrs.get('href', '').startswith('/wiki/P-'):
-            self.links.add(unquote(attrs['href'][6:]).replace('_', ' '))
+            self.sources.add(self.source)
+        if tag == 'a':
+            url = urlsplit(attrs.get('href', ''))
+            if not url.netloc or url.hostname in ('shinycolors.wiki', 'www.shinycolors.wiki'):
+                if url.path.startswith('/wiki/P-'):
+                    self.links.add(unquote(url.path[6:]).replace('_', ' '))
+                elif url.path == '/w/index.php':
+                    query = parse_qs(url.query)
+                    title = query.get('title', [''])[0].replace('_', ' ')
+                    if title.startswith('P-') and query.get('redlink') == ['1']:
+                        self.redlinks.add(title)
         if tag == 'table':
             self.stack.append({'rows': [], 'row': [], 'source': self.source})
         if not self.stack:
@@ -119,31 +135,8 @@ def parse_tables(parser):
                     if character in CHARACTERS:
                         group['character'] = character
                     groups.append(group)
-        elif 'choice' in headers and all(key in headers for key in ('vocal', 'dance', 'visual', 'mental', 'sp')):
-            choice_index = headers.index('choice')
-            name_index = headers.index('event name') if 'event name' in headers else None
-            events = {}
-            for row in rows[1:]:
-                if len(row) != len(headers):
-                    continue
-                text = row[choice_index]
-                if not text or text in ('---', '—', '-', 'None', 'N/A', 'なし', '?', '???'):
-                    continue
-                effects = {}
-                valid = True
-                for key in ('vocal', 'dance', 'visual', 'mental', 'sp'):
-                    value = row[headers.index(key)].replace('−', '-').replace('＋', '+').strip()
-                    if re.fullmatch(r'[+-]?\d+', value):
-                        if int(value):
-                            effects[key] = int(value)
-                    elif value not in ('', '-', '—', '0'):
-                        valid = False
-                if valid and effects:
-                    name = row[name_index] if name_index is not None else ''
-                    events.setdefault(name, []).append({'text': text, 'effects': effects})
-            for title, choices in events.items():
-                if 2 <= len(choices) <= 3:
-                    groups.append({'kind': 'event', 'title': title, 'source': source, 'choices': choices})
+        else:
+            groups.extend(parse_event_groups(rows, source))
     return groups
 
 
@@ -272,7 +265,8 @@ def main():
     ap.add_argument('--batch-size', type=int, default=10)
     ap.add_argument('--max-cache-age', type=float, default=86400, help='Cache lifetime in seconds; 0 forces fresh requests')
     ap.add_argument('--output', type=Path, default=ROOT / 'src/data/choice-effects.json')
-    ap.add_argument('--report', type=Path, help='Write a machine-readable change summary')
+    ap.add_argument('--report', type=Path, help='Write a machine-readable change and per-card coverage summary')
+    ap.add_argument('--previous-report', type=Path, help='Compare card identities with an earlier coverage report')
     args = ap.parse_args()
     if args.batch_size < 1 or args.delay < 0 or args.max_cache_age < 0:
         ap.error('batch-size must be positive; delay and max-cache-age must be nonnegative')
@@ -292,6 +286,8 @@ def main():
     if len(commus) < 25 or len(cards) < 300:
         raise ValueError('Wiki page listing is incomplete; refusing to replace the catalogue')
     groups = []
+    card_audits = []
+    card_set = set(cards)
     for offset in range(0, len(pages), args.batch_size):
         batch = pages[offset:offset + args.batch_size]
         text = '\n'.join('<div data-sczh-source="' + html.escape(p, quote=True) + '">\n{{:' + p + '}}\n</div>' for p in batch)
@@ -303,8 +299,25 @@ def main():
             raise ValueError('Wiki template expansion failed; reduce --batch-size')
         parser = Tables()
         parser.feed(content)
-        groups.extend(parse_tables(parser))
+        batch_groups = parse_tables(parser)
+        groups.extend(batch_groups)
+        card_audits.extend(audit_card(page, parser.tables, batch_groups, grid, WIKI, page in parser.sources)
+                           for page in batch if page in card_set)
         print(f'{min(offset + len(batch), len(pages))}/{len(pages)} pages, {len(groups)} choice groups', flush=True)
+    previous_coverage = json.loads(args.previous_report.read_text(encoding='utf-8'))['coverage'] if args.previous_report else None
+    coverage = summarize_coverage(card_audits, groups, previous_coverage)
+    coverage['checkedAt'] = datetime.now(timezone.utc).isoformat()
+    coverage['missingWikiPages'] = sorted(listing.redlinks - card_set)
+    coverage['unmatchedProduceLinks'] = sorted(listing.links - card_set)
+    def write_report(report):
+        if args.report:
+            args.report.parent.mkdir(parents=True, exist_ok=True)
+            args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    # Keep diagnostics even when a later correction or validation fails.
+    write_report({'coverage': coverage, 'validated': False})
+    print('Card coverage: ' + json.dumps({k: v for k, v in coverage.items() if k not in ('cards', 'externalEventSources')}, ensure_ascii=False), flush=True)
+    if any(c['status'] in ('parser_gap', 'missing_page_wrapper') for c in card_audits):
+        raise ValueError('Card coverage audit detected a parser gap or missing page wrapper; existing catalogue preserved')
     corrections = json.loads((ROOT / 'src/data/choice-effect-corrections.json').read_text(encoding='utf-8'))
     apply_corrections(groups, corrections)
     groups = list({json.dumps(group, ensure_ascii=False, sort_keys=True): group for group in groups}.values())
@@ -312,9 +325,9 @@ def main():
     if counts['morning'] < 300 or counts['audition'] < 100 or counts['event'] < 500:
         raise ValueError(f'Too few parsed groups: {counts}; existing catalogue preserved')
     report = save_catalogue(groups, args.output)
-    if args.report:
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(json.dumps(report, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
+    final_coverage = summarize_coverage(card_audits, groups, previous_coverage)
+    coverage.update(final_coverage)
+    write_report({**report, 'coverage': coverage, 'validated': True})
     print(json.dumps(report, ensure_ascii=False))
 
 
