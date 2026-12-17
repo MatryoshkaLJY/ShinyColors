@@ -1,0 +1,40 @@
+name: Check choice coverage
+
+on:
+  push:
+    branches: ['fix/choice-coverage-*']
+    paths:
+      - 'script/**'
+      - 'test/**'
+      - '.github/workflows/check-choice-coverage.yml'
+      - '.github/workflows/publish-userscript.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run offline regression suite
+        run: python3 -m unittest discover -s test -p 'test_*.py'
+      - name: Verify live Wiki against existing catalogue without publishing
+        run: |
+          cp src/data/choice-effects.json "$RUNNER_TEMP/choice-effects.json"
+          python3 script/updateChoiceEffects.py \
+            --cache "$RUNNER_TEMP/choice-audit" --max-cache-age 0 \
+            --output "$RUNNER_TEMP/choice-effects.json" \
+            --report "$RUNNER_TEMP/choice-update.json"
+      - name: Upload validation report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: choice-coverage
+          path: ${{ runner.temp }}/choice-update.json
+          if-no-files-found: warn
+          retention-days: 30
